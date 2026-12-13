@@ -9,8 +9,10 @@ Bot de ticket pentru server Discord romanesc.
 - Cand un user apasa butonul, botul ii cere ID-ul din joc.
 - Creeaza un canal privat `ticket-suport-user`.
 - Fiecare user poate avea doar 1 ticket deschis.
-- Ticketul poate fi inchis doar de rolul autorizat.
+- Staff-ul vede ticketul, dar scrie doar dupa ce apasa `Preia Ticket`.
+- Ticketul poate fi inchis de staff-ul care l-a preluat sau de rolul autorizat.
 - La inchidere, canalul se sterge automat.
+- Dupa un redeploy pe Railway, botul reface singur ticketurile deschise din canalele Discord (inclusiv cine le-a preluat).
 
 ## Variabile Railway
 
@@ -28,7 +30,8 @@ NIXPACKS_PYTHON_VERSION=3.11
 ## Roluri
 
 - Rol care vede si scrie in ticketuri: `1505906083812737134`
-- Rol care poate apasa butonul `Ticket terminat`: `1516627835538903140`
+- Rol care poate inchide orice ticket (`Ticket terminat`): `1516627835538903140`
+- In plus, staff-ul care a preluat un ticket il poate inchide si el.
 
 ## Permisiuni bot
 

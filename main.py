@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import asyncio
 from pathlib import Path
@@ -65,6 +66,15 @@ def can_staff_take_ticket(member: discord.Member) -> bool:
     return has_role(member, TICKET_SUPPORT_ROLE_ID) or has_role(member, TICKET_CLOSE_ROLE_ID)
 
 
+def can_close_ticket(member: discord.Member, record: dict | None) -> bool:
+    # Poate inchide: rolul de inchidere sau membrul staff care a preluat ticketul.
+    if has_role(member, TICKET_CLOSE_ROLE_ID):
+        return True
+
+    taken_by = record.get("taken_by") if record else None
+    return bool(taken_by) and str(taken_by) == str(member.id) and can_staff_take_ticket(member)
+
+
 def safe_channel_name(name: str) -> str:
     clean = name.lower()
     allowed = "abcdefghijklmnopqrstuvwxyz0123456789-_"
@@ -88,6 +98,71 @@ def get_ticket_record_by_channel(channel_id: int) -> tuple[str | None, dict | No
                 return user_id, record
 
     return None, None
+
+
+# Topicul pus la crearea ticketului: "Ticket creat de X | UserID: 123 | GameID: 456"
+TICKET_TOPIC_RE = re.compile(r"^Ticket creat de .+? \| UserID: (\d+) \| GameID: (.*)$", re.DOTALL)
+
+
+def record_from_channel(channel: discord.TextChannel) -> tuple[str | None, dict | None]:
+    """Reface ticketul din canalul Discord: creatorul din topic, cine l-a preluat din permisiuni."""
+    match = TICKET_TOPIC_RE.match(channel.topic or "")
+    if not match:
+        return None, None
+
+    owner_id = match.group(1)
+    taken_by = None
+
+    # La "Preia Ticket" staff-ul primeste drept de scriere pe canal (creatorul si botul il au deja).
+    for target, overwrite in channel.overwrites.items():
+        if not isinstance(target, discord.Member) or target.bot or str(target.id) == owner_id:
+            continue
+        if overwrite.send_messages and can_staff_take_ticket(target):
+            taken_by = str(target.id)
+            break
+
+    return owner_id, {
+        "channel_id": str(channel.id),
+        "game_id": match.group(2).strip(),
+        "taken_by": taken_by
+    }
+
+
+def restore_tickets_from_discord() -> int:
+    """
+    Pe Railway fisierul active_tickets.json se goleste la fiecare redeploy.
+    La pornire botul reface din canalele Discord ticketurile care lipsesc din fisier.
+    """
+    known_channels = {
+        str(value.get("channel_id") if isinstance(value, dict) else value)
+        for value in active_tickets.values()
+    }
+    restored = 0
+
+    for guild in bot.guilds:
+        for channel in guild.text_channels:
+            if str(channel.id) in known_channels:
+                continue
+
+            owner_id, record = record_from_channel(channel)
+            if not owner_id:
+                continue
+
+            # Daca userul are deja un ticket valid inregistrat, nu il suprascriem.
+            existing = active_tickets.get(owner_id)
+            if existing:
+                existing_channel = existing.get("channel_id") if isinstance(existing, dict) else existing
+                if existing_channel and bot.get_channel(int(existing_channel)):
+                    continue
+
+            active_tickets[owner_id] = record
+            known_channels.add(str(channel.id))
+            restored += 1
+
+    if restored:
+        save_active_tickets(active_tickets)
+
+    return restored
 
 
 async def send_log(guild: discord.Guild, embed: discord.Embed):
@@ -138,7 +213,7 @@ def build_ticket_embed(member: discord.Member, game_id: str) -> discord.Embed:
     )
     embed.add_field(name="ID jucător", value=f"`{game_id}`", inline=True)
     embed.add_field(name="Creat de", value=member.mention, inline=True)
-    embed.set_footer(text="Doar staff-ul autorizat poate prelua / închide ticketul.")
+    embed.set_footer(text="Doar staff-ul poate prelua ticketul. Îl poate închide cine l-a preluat sau rolul autorizat.")
     return embed
 
 
@@ -364,13 +439,6 @@ class CloseReasonModal(discord.ui.Modal, title="Închide Ticket"):
             )
             return
 
-        if not has_role(interaction.user, TICKET_CLOSE_ROLE_ID):
-            await interaction.response.send_message(
-                "❌ Nu ai permisiunea să închizi acest ticket.",
-                ephemeral=True
-            )
-            return
-
         channel = interaction.channel
         if not isinstance(channel, discord.TextChannel):
             await interaction.response.send_message(
@@ -380,6 +448,13 @@ class CloseReasonModal(discord.ui.Modal, title="Închide Ticket"):
             return
 
         owner_id, record = get_ticket_record_by_channel(channel.id)
+
+        if not can_close_ticket(interaction.user, record):
+            await interaction.response.send_message(
+                "❌ Ticketul îl poate închide doar cine l-a preluat sau rolul autorizat.",
+                ephemeral=True
+            )
+            return
 
         if owner_id:
             active_tickets.pop(owner_id, None)
@@ -504,7 +579,8 @@ class TicketControlView(discord.ui.View):
             save_active_tickets(active_tickets)
 
             await interaction.response.send_message(
-                f"✅ Ticket preluat de {interaction.user.mention}."
+                f"✅ Ticket preluat de {interaction.user.mention}.\n"
+                "Îl poate închide oricând cu butonul **Ticket terminat**."
             )
 
             log_embed = discord.Embed(
@@ -543,9 +619,10 @@ class TicketControlView(discord.ui.View):
             )
             return
 
-        if not has_role(interaction.user, TICKET_CLOSE_ROLE_ID):
+        _, record = get_ticket_record_by_channel(interaction.channel_id)
+        if not can_close_ticket(interaction.user, record):
             await interaction.response.send_message(
-                "❌ Nu ai permisiunea să închizi acest ticket.",
+                "❌ Ticketul îl poate închide doar cine l-a preluat sau rolul autorizat.",
                 ephemeral=True
             )
             return
@@ -586,6 +663,13 @@ async def on_ready():
 
     bot.add_view(TicketPanelView())
     bot.add_view(TicketControlView())
+
+    try:
+        restored = restore_tickets_from_discord()
+        if restored:
+            print(f"Ticketuri refacute din canalele Discord: {restored}")
+    except Exception as e:
+        print(f"Eroare la refacerea ticketurilor: {e}")
 
     try:
         await bot.tree.sync()
